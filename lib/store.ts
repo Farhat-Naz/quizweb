@@ -1,10 +1,8 @@
 import { promises as fs } from "fs";
 import path from "path";
 import { randomUUID } from "crypto";
+import { neon } from "@neondatabase/serverless";
 import type { Question, QuestionInput } from "./types";
-
-const DATA_DIR = path.join(process.cwd(), "data");
-const DATA_FILE = path.join(DATA_DIR, "questions.json");
 
 const SEED_QUESTIONS: Question[] = [
   {
@@ -52,50 +50,141 @@ const SEED_QUESTIONS: Question[] = [
   },
 ];
 
-async function ensureFile(): Promise<void> {
+interface Store {
+  getQuestions(): Promise<Question[]>;
+  addQuestion(input: QuestionInput): Promise<Question>;
+  updateQuestion(id: string, input: QuestionInput): Promise<Question | null>;
+  deleteQuestion(id: string): Promise<boolean>;
+}
+
+// --- File store (local development) ---------------------------------------
+
+const DATA_DIR = path.join(process.cwd(), "data");
+const DATA_FILE = path.join(DATA_DIR, "questions.json");
+
+async function readFileQuestions(): Promise<Question[]> {
   try {
-    await fs.access(DATA_FILE);
+    const raw = await fs.readFile(DATA_FILE, "utf-8");
+    return JSON.parse(raw) as Question[];
   } catch {
-    await fs.mkdir(DATA_DIR, { recursive: true });
-    await fs.writeFile(DATA_FILE, JSON.stringify(SEED_QUESTIONS, null, 2));
+    await writeFileQuestions(SEED_QUESTIONS);
+    return [...SEED_QUESTIONS];
   }
 }
 
-export async function getQuestions(): Promise<Question[]> {
-  await ensureFile();
-  const raw = await fs.readFile(DATA_FILE, "utf-8");
-  return JSON.parse(raw) as Question[];
-}
-
-async function saveQuestions(questions: Question[]): Promise<void> {
+async function writeFileQuestions(questions: Question[]): Promise<void> {
   await fs.mkdir(DATA_DIR, { recursive: true });
   await fs.writeFile(DATA_FILE, JSON.stringify(questions, null, 2));
 }
 
-export async function addQuestion(input: QuestionInput): Promise<Question> {
-  const questions = await getQuestions();
-  const question: Question = { ...input, id: randomUUID() };
-  questions.push(question);
-  await saveQuestions(questions);
-  return question;
+const fileStore: Store = {
+  getQuestions: readFileQuestions,
+  async addQuestion(input) {
+    const questions = await readFileQuestions();
+    const question: Question = { ...input, id: randomUUID() };
+    questions.push(question);
+    await writeFileQuestions(questions);
+    return question;
+  },
+  async updateQuestion(id, input) {
+    const questions = await readFileQuestions();
+    const index = questions.findIndex((q) => q.id === id);
+    if (index === -1) return null;
+    questions[index] = { ...input, id };
+    await writeFileQuestions(questions);
+    return questions[index];
+  },
+  async deleteQuestion(id) {
+    const questions = await readFileQuestions();
+    const filtered = questions.filter((q) => q.id !== id);
+    if (filtered.length === questions.length) return false;
+    await writeFileQuestions(filtered);
+    return true;
+  },
+};
+
+// --- Postgres store (production, e.g. Neon on Vercel) ---------------------
+
+function createPgStore(databaseUrl: string): Store {
+  const sql = neon(databaseUrl);
+  let ready: Promise<void> | null = null;
+
+  function ensureReady(): Promise<void> {
+    if (!ready) {
+      ready = (async () => {
+        await sql`
+          CREATE TABLE IF NOT EXISTS questions (
+            pos SERIAL,
+            id TEXT PRIMARY KEY,
+            data JSONB NOT NULL
+          )
+        `;
+        const [{ count }] = await sql`
+          SELECT COUNT(*)::int AS count FROM questions
+        `;
+        if (count === 0) {
+          for (const q of SEED_QUESTIONS) {
+            const { id, ...data } = q;
+            await sql`
+              INSERT INTO questions (id, data)
+              VALUES (${id}, ${JSON.stringify(data)})
+              ON CONFLICT (id) DO NOTHING
+            `;
+          }
+        }
+      })().catch((err) => {
+        ready = null; // allow retry on next request
+        throw err;
+      });
+    }
+    return ready;
+  }
+
+  return {
+    async getQuestions() {
+      await ensureReady();
+      const rows = await sql`
+        SELECT id, data FROM questions ORDER BY pos
+      `;
+      return rows.map((row) => ({
+        ...(row.data as QuestionInput),
+        id: row.id as string,
+      }));
+    },
+    async addQuestion(input) {
+      await ensureReady();
+      const id = randomUUID();
+      await sql`
+        INSERT INTO questions (id, data)
+        VALUES (${id}, ${JSON.stringify(input)})
+      `;
+      return { ...input, id };
+    },
+    async updateQuestion(id, input) {
+      await ensureReady();
+      const rows = await sql`
+        UPDATE questions SET data = ${JSON.stringify(input)}
+        WHERE id = ${id}
+        RETURNING id
+      `;
+      return rows.length > 0 ? { ...input, id } : null;
+    },
+    async deleteQuestion(id) {
+      await ensureReady();
+      const rows = await sql`
+        DELETE FROM questions WHERE id = ${id} RETURNING id
+      `;
+      return rows.length > 0;
+    },
+  };
 }
 
-export async function updateQuestion(
-  id: string,
-  input: QuestionInput
-): Promise<Question | null> {
-  const questions = await getQuestions();
-  const index = questions.findIndex((q) => q.id === id);
-  if (index === -1) return null;
-  questions[index] = { ...input, id };
-  await saveQuestions(questions);
-  return questions[index];
-}
+// --- Store selection -------------------------------------------------------
 
-export async function deleteQuestion(id: string): Promise<boolean> {
-  const questions = await getQuestions();
-  const filtered = questions.filter((q) => q.id !== id);
-  if (filtered.length === questions.length) return false;
-  await saveQuestions(filtered);
-  return true;
-}
+const databaseUrl = process.env.DATABASE_URL || process.env.POSTGRES_URL;
+const store: Store = databaseUrl ? createPgStore(databaseUrl) : fileStore;
+
+export const getQuestions = store.getQuestions;
+export const addQuestion = store.addQuestion;
+export const updateQuestion = store.updateQuestion;
+export const deleteQuestion = store.deleteQuestion;
